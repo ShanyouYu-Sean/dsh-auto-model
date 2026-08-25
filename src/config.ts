@@ -35,6 +35,7 @@ export interface Config {
   enableDirectAnswer?: boolean
   maxDirectAnswerChars?: number
   maxDecisionCacheEntries?: number
+  migrateSessionIds?: string[]
   logDecisions?: boolean
   decisionLogLevel?: string
 }
@@ -65,6 +66,7 @@ export interface ResolvedConfig {
   enableDirectAnswer: boolean
   maxDirectAnswerChars: number
   maxDecisionCacheEntries: number
+  migrateSessionIds: string[]
   logDecisions: boolean
   decisionLogLevel: DecisionLogLevel
 }
@@ -131,7 +133,7 @@ export const Config: z<Config> = z.object({
   classifierProvider: z.string().default(DEFAULT_CLASSIFIER_PROVIDER),
   classifierModel: z.string().default(DEFAULT_CLASSIFIER_MODEL),
   classifierReasoningEffort: z.string().default(DEFAULT_CLASSIFIER_REASONING),
-  classifierMaxTokens: z.number().step(1).min(16).max(4096).default(256),
+  classifierMaxTokens: z.number().step(1).min(16).max(4096).default(512),
   classifierMaxTextChars: z.number().step(1).min(256).max(100_000).default(12_000),
   classifierPrompt: z.string().default(DEFAULT_CLASSIFIER_PROMPT),
   visionProvider: z.string().default(DEFAULT_VISION_PROVIDER),
@@ -149,6 +151,7 @@ export const Config: z<Config> = z.object({
   enableDirectAnswer: z.boolean().default(true),
   maxDirectAnswerChars: z.number().step(1).min(1).max(100_000).default(4000),
   maxDecisionCacheEntries: z.number().step(1).min(1).max(100_000).default(2048),
+  migrateSessionIds: z.array(z.string()).default([]),
   logDecisions: z.boolean().default(true),
   decisionLogLevel: z.string().default('info'),
 })
@@ -199,7 +202,7 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
     classifierProvider,
     classifierModel: required(config.classifierModel, DEFAULT_CLASSIFIER_MODEL, 'classifierModel'),
     classifierReasoningEffort: required(config.classifierReasoningEffort, DEFAULT_CLASSIFIER_REASONING, 'classifierReasoningEffort'),
-    classifierMaxTokens: config.classifierMaxTokens ?? 256,
+    classifierMaxTokens: config.classifierMaxTokens ?? 512,
     classifierMaxTextChars: config.classifierMaxTextChars ?? 12_000,
     classifierPrompt: required(config.classifierPrompt, DEFAULT_CLASSIFIER_PROMPT, 'classifierPrompt'),
     visionProvider,
@@ -217,6 +220,7 @@ export function resolveConfig(config: Config = {}): ResolvedConfig {
     enableDirectAnswer: config.enableDirectAnswer ?? true,
     maxDirectAnswerChars: config.maxDirectAnswerChars ?? 4000,
     maxDecisionCacheEntries: config.maxDecisionCacheEntries ?? 2048,
+    migrateSessionIds: [...new Set((config.migrateSessionIds ?? []).map(value => value.trim()).filter(Boolean))],
     logDecisions: config.logDecisions ?? true,
     decisionLogLevel: decisionLogLevel as DecisionLogLevel,
   }

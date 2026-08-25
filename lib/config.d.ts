@@ -32,6 +32,7 @@ export interface Config {
     enableDirectAnswer?: boolean;
     maxDirectAnswerChars?: number;
     maxDecisionCacheEntries?: number;
+    migrateSessionIds?: string[];
     logDecisions?: boolean;
     decisionLogLevel?: string;
 }
@@ -61,6 +62,7 @@ export interface ResolvedConfig {
     enableDirectAnswer: boolean;
     maxDirectAnswerChars: number;
     maxDecisionCacheEntries: number;
+    migrateSessionIds: string[];
     logDecisions: boolean;
     decisionLogLevel: DecisionLogLevel;
 }

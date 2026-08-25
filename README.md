@@ -47,7 +47,7 @@
 ## 安装
 
 ```bash
-dsh plugin --profile web add github:ShanyouYu-Sean/dsh-auto-model#v0.1.0
+dsh plugin --profile web add github:ShanyouYu-Sean/dsh-auto-model#v0.1.1
 systemctl --user restart dsh-web.service
 ```
 
@@ -70,6 +70,7 @@ agent-default-model:
     classifierProvider: deepseek-official
     classifierModel: deepseek-v4-flash
     classifierReasoningEffort: low
+    classifierMaxTokens: 512
 
     visionProvider: deepseek-official
     visionModel: deepseek-v4-flash-vision-exp
@@ -97,6 +98,8 @@ agent-default-model:
     persistentVisionCache: true
     visionCacheMaxAgeDays: 30
     maxDecisionCacheEntries: 2048
+    # 可选：把指定旧 Session 的模型选择一次性持久迁移到 Auto；重复启动会自动跳过。
+    migrateSessionIds: []
     logDecisions: true
     decisionLogLevel: info
 ```
@@ -118,7 +121,7 @@ dsh-auto-model: tier=research source=classifier route=deepseek-official/deepseek
 3. 从 profile bundles、dependencies、lockfile、node_modules 和旧缓存中删除 `dsh-auto-reasoning` 与 `dsh-auto-vision`。
 4. 重启正式服务并确认通道、定时任务与模型目录健康。
 
-已有会话不会被自动改写；重新选择 Auto Model 或创建新 Session 后启用新路由。历史聊天、文件和定时任务不依赖旧插件包，不会因卸载而删除。
+新 Session 会使用全局默认模型。对于已有 Session，可在 `migrateSessionIds` 中列出 ID；插件只追加一条非正文 `request/header`，保留 System Prompt、工具、聊天、文件和定时任务，并在已迁移时自动跳过。
 
 ## 开发
 

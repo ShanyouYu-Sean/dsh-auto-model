@@ -20,6 +20,8 @@ describe('resolveConfig', () => {
     const parsed = Config({ decisionLogLevel: 'warn' })
     assert.equal(parsed.routes?.length, 4)
     assert.equal(parsed.classifierModel, 'deepseek-v4-flash')
+    assert.equal(parsed.classifierMaxTokens, 512)
+    assert.deepEqual(parsed.migrateSessionIds, [])
     assert.equal(parsed.decisionLogLevel, 'warn')
   })
 

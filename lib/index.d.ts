@@ -7,6 +7,7 @@ export { SemanticClassifier, higherTier, parseTier } from './classifier.js';
 export { Config, resolveConfig } from './config.js';
 export type { Config as AutoModelConfig, ResolvedConfig, ResolvedRoute, RouteConfig, TaskTier, } from './config.js';
 export { DecisionCache } from './decision-cache.js';
+export { installSessionMigration, migrationHeader } from './migration.js';
 export { addUsage } from './usage.js';
 export declare const name = "dsh-auto-model";
 export declare const inject: string[];

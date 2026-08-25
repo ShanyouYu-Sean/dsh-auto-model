@@ -3,6 +3,7 @@ import { AutoModelAdapter } from './adapter.js'
 import { VisionCache } from './cache.js'
 import { Config, resolveConfig } from './config.js'
 import type { Config as PluginConfig } from './config.js'
+import { installSessionMigration } from './migration.js'
 
 export { AutoModelAdapter } from './adapter.js'
 export { VisionCache, visionCacheKey } from './cache.js'
@@ -16,10 +17,11 @@ export type {
   TaskTier,
 } from './config.js'
 export { DecisionCache } from './decision-cache.js'
+export { installSessionMigration, migrationHeader } from './migration.js'
 export { addUsage } from './usage.js'
 
 export const name = 'dsh-auto-model'
-export const inject = ['llm']
+export const inject = ['llm', 'sessions']
 export { Config as defaultConfigSchema }
 
 export function apply(ctx: Context, config: PluginConfig): void {
@@ -34,4 +36,5 @@ export function apply(ctx: Context, config: PluginConfig): void {
     },
   })
   ctx.llm.registerAdapter([resolved.provider], new AutoModelAdapter(ctx, resolved, visionCache))
+  installSessionMigration(ctx, resolved)
 }
