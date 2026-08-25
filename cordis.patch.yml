@@ -1,0 +1,7 @@
+- insert:
+    - id: dsh-auto-model
+      name: dsh-auto-model
+      config:
+        provider: auto-model
+        model: auto
+        logDecisions: true

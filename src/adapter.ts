@@ -1,0 +1,291 @@
+import type { Context } from '@deepseek-ai/cordis'
+import {
+  LlmAdapter,
+  LlmError,
+  ReasoningEffortId,
+} from '@deepseek-ai/dsh-llm'
+import type {
+  GenerateOptions,
+  LlmModelInfo,
+  LlmProviderInfo,
+  LlmResolvedModelInfo,
+  StreamChunk,
+  TokenUsage,
+} from '@deepseek-ai/dsh-llm'
+import { SemanticClassifier, higherTier } from './classifier.js'
+import { VisionCache, visionCacheKey } from './cache.js'
+import type { ResolvedConfig, ResolvedRoute, TaskTier } from './config.js'
+import { DecisionCache } from './decision-cache.js'
+import type { PreparedTurn } from './decision-cache.js'
+import {
+  collectImageRefs,
+  currentHumanMessage,
+  humanUserCount,
+  messageImageRefs,
+  messageText,
+  replaceImagesWithObservations,
+  VISION_SECURITY_SUFFIX,
+} from './messages.js'
+import { addUsage } from './usage.js'
+
+function usageText(usage: TokenUsage | undefined): string {
+  if (usage === undefined) return 'setupTokens=0'
+  return `setupInput=${usage.inputTokens} setupCacheRead=${usage.cacheReadTokens ?? 0} setupOutput=${usage.outputTokens} setupReasoning=${usage.reasoningTokens ?? 0}`
+}
+
+function finishErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export class AutoModelAdapter extends LlmAdapter {
+  private readonly classifier: SemanticClassifier
+  private readonly decisions: DecisionCache
+
+  constructor(
+    private readonly ctx: Context,
+    private readonly config: ResolvedConfig,
+    private readonly visionCache: VisionCache,
+  ) {
+    super()
+    this.classifier = new SemanticClassifier(ctx, config)
+    this.decisions = new DecisionCache(config.maxDecisionCacheEntries)
+  }
+
+  override providerInfo(provider: string): LlmProviderInfo {
+    if (provider !== this.config.provider) throw new LlmError(`dsh-auto-model: unknown provider "${provider}"`, 'INVALID_PROVIDER')
+    return { id: provider, name: 'Auto Model' }
+  }
+
+  private assertModel(provider: string, model: string): void {
+    if (provider !== this.config.provider || model !== this.config.model) {
+      throw new LlmError(`dsh-auto-model: expected ${this.config.provider}/${this.config.model}`, 'INVALID_MODEL')
+    }
+  }
+
+  private async virtualModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    this.assertModel(provider, model)
+    const baseRoute = this.config.routes[this.config.fallbackTier]
+    const base = await this.ctx.llm.resolveModelInfo(baseRoute.provider, baseRoute.model, signal)
+    const auto = ReasoningEffortId('auto')
+    return {
+      ...base,
+      provider,
+      id: model,
+      name: 'Auto Model · Semantic Router',
+      description: 'Automatically selects a text/vision model and reasoning effort for each user task.',
+      inputModalities: ['text', 'image'],
+      reasoning: {
+        efforts: [{ id: auto, name: 'Auto', description: 'Semantic model and reasoning-effort routing.' }],
+        defaultEffort: auto,
+      },
+    }
+  }
+
+  override async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    return [await this.virtualModel(provider, this.config.model)]
+  }
+
+  override resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    return this.virtualModel(provider, model, signal)
+  }
+
+  private log(line: string, level = this.config.decisionLogLevel): void {
+    if (level === 'warn') process.stderr.write(`${line}\n`)
+    else if (level === 'debug') this.ctx.logger.debug(line)
+    else this.ctx.logger.info(line)
+  }
+
+  private logFailure(stage: string, error: unknown): void {
+    this.log(`dsh-auto-model: ${stage} failed; using safe fallback: ${finishErrorMessage(error)}`, 'warn')
+  }
+
+  private metadata(options: GenerateOptions, previousTier: TaskTier | undefined) {
+    const current = currentHumanMessage(options.messages)
+    const currentIndex = current === undefined ? -1 : options.messages.indexOf(current)
+    const toolResultCount = options.messages
+      .slice(currentIndex + 1)
+      .filter(message => message.source.kind === 'tool')
+      .length
+    return {
+      text: messageText(current),
+      ...(previousTier === undefined ? {} : { previousTier }),
+      hasConversationHistory: humanUserCount(options.messages) > 1,
+      imageCount: messageImageRefs(current).length,
+      toolResultCount,
+    }
+  }
+
+  private directEligible(options: GenerateOptions, directAnswer: string | undefined): directAnswer is string {
+    return this.config.enableDirectAnswer
+      && directAnswer !== undefined
+      && humanUserCount(options.messages) === 1
+      && options.system === undefined
+      && (options.tools?.length ?? 0) === 0
+  }
+
+  private async prepare(options: GenerateOptions, sessionKey: string): Promise<PreparedTurn> {
+    if (options.purpose !== undefined) {
+      return {
+        tier: 'simple',
+        source: 'auxiliary',
+        observations: new Map(),
+        classifierCalls: 0,
+        visionCalls: 0,
+      }
+    }
+
+    const previousTier = this.decisions.previousTier(sessionKey)
+    const metadata = this.metadata(options, previousTier)
+    const refs = collectImageRefs(options.messages)
+    if (refs.length > this.config.maxImagesPerRequest) {
+      throw new LlmError(`dsh-auto-model: request contains ${refs.length} images; configured limit is ${this.config.maxImagesPerRequest}`, 'AUTO_MODEL_IMAGE_LIMIT')
+    }
+    const observations = new Map<string, string>()
+    let setupUsage: TokenUsage | undefined
+    let selectedTier: TaskTier | undefined
+    let directAnswer: string | undefined
+    let visionCalls = 0
+
+    try {
+      for (const ref of refs) {
+        const key = visionCacheKey(ref, this.config.visionProvider, this.config.visionModel, this.config.visionPrompt, this.config.visionMaxTokens)
+        const result = await this.visionCache.getOrCreate(key, () => this.classifier.inspectImage(ref, metadata, options))
+        observations.set(String(ref.attachmentId), result.observation)
+        if (!result.cached) {
+          visionCalls += 1
+          setupUsage = addUsage(setupUsage, result.usage)
+          if (result.tier !== undefined) selectedTier = selectedTier === undefined ? result.tier : higherTier(selectedTier, result.tier)
+          if (refs.length === 1 && result.directAnswer !== undefined) directAnswer = result.directAnswer
+        }
+      }
+    } catch (error: unknown) {
+      this.logFailure('vision router', error)
+      return {
+        tier: this.config.fallbackTier,
+        source: 'fallback',
+        observations,
+        ...(setupUsage === undefined ? {} : { setupUsage }),
+        classifierCalls: 0,
+        visionCalls,
+        directVisionFallback: true,
+      }
+    }
+
+    if (selectedTier !== undefined) {
+      return {
+        tier: selectedTier,
+        source: 'vision',
+        ...(this.directEligible(options, directAnswer) ? { directAnswer } : {}),
+        observations,
+        ...(setupUsage === undefined ? {} : { setupUsage }),
+        classifierCalls: 0,
+        visionCalls,
+      }
+    }
+
+    try {
+      const result = await this.classifier.classify(metadata, options)
+      setupUsage = addUsage(setupUsage, result.usage)
+      return {
+        tier: result.tier,
+        source: 'classifier',
+        ...(this.directEligible(options, result.directAnswer) ? { directAnswer: result.directAnswer } : {}),
+        observations,
+        ...(setupUsage === undefined ? {} : { setupUsage }),
+        classifierCalls: 1,
+        visionCalls,
+      }
+    } catch (error: unknown) {
+      this.logFailure('text classifier', error)
+      return {
+        tier: this.config.fallbackTier,
+        source: 'fallback',
+        observations,
+        ...(setupUsage === undefined ? {} : { setupUsage }),
+        classifierCalls: 1,
+        visionCalls,
+      }
+    }
+  }
+
+  private route(tier: TaskTier): ResolvedRoute {
+    return this.config.routes[tier]
+  }
+
+  private async validateRoute(route: ResolvedRoute, signal?: AbortSignal): Promise<void> {
+    const model = await this.ctx.llm.resolveModelInfo(route.provider, route.model, signal)
+    if (model.reasoning !== undefined && !model.reasoning.efforts.some(effort => String(effort.id) === route.reasoningEffort)) {
+      throw new LlmError(
+        `dsh-auto-model: ${route.provider}/${route.model} does not support reasoning effort "${route.reasoningEffort}"`,
+        'AUTO_MODEL_INVALID_ROUTE',
+      )
+    }
+  }
+
+  private async *direct(answer: string, usage: TokenUsage | undefined): AsyncIterable<StreamChunk> {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text: answer }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } }
+    if (usage !== undefined) yield { type: 'usage', usage }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+
+  private downstreamOptions(options: GenerateOptions, prepared: PreparedTurn, route: ResolvedRoute): GenerateOptions {
+    if (prepared.directVisionFallback === true) {
+      return {
+        ...options,
+        provider: this.config.visionProvider,
+        model: this.config.visionModel,
+        reasoningEffort: ReasoningEffortId(this.config.visionReasoningEffort),
+      }
+    }
+    const hasObservations = prepared.observations.size > 0
+    return {
+      ...options,
+      provider: route.provider,
+      model: route.model,
+      reasoningEffort: ReasoningEffortId(route.reasoningEffort),
+      ...(hasObservations ? { messages: replaceImagesWithObservations(options.messages, prepared.observations) } : {}),
+      ...(hasObservations
+        ? { system: options.system === undefined || options.system.length === 0 ? VISION_SECURITY_SUFFIX : `${options.system}\n\n${VISION_SECURITY_SUFFIX}` }
+        : {}),
+    }
+  }
+
+  override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    this.assertModel(options.provider, options.model)
+    if (options.reasoningEffort !== undefined && String(options.reasoningEffort) !== 'auto') {
+      throw new LlmError('dsh-auto-model: the virtual model supports only the Auto effort', 'AUTO_MODEL_INVALID_EFFORT')
+    }
+    const current = currentHumanMessage(options.messages)
+    const sessionKey = String(options.sessionId ?? 'no-session')
+    const turnKey = `${sessionKey}|${String(current?.id ?? 'no-user-message')}|purpose:${options.purpose ?? 'conversation'}`
+    const handle = await this.decisions.acquire(turnKey, sessionKey, () => this.prepare(options, sessionKey))
+    const prepared = handle.value
+    const route = this.route(prepared.tier)
+
+    if (this.config.logDecisions) {
+      this.log(`dsh-auto-model: tier=${prepared.tier} source=${prepared.source} route=${route.provider}/${route.model} effort=${route.reasoningEffort} classifierCalls=${prepared.classifierCalls} visionCalls=${prepared.visionCalls} direct=${prepared.directAnswer !== undefined} ${usageText(handle.setupUsage)}`)
+    }
+    if (prepared.directAnswer !== undefined) {
+      yield * this.direct(prepared.directAnswer, handle.setupUsage)
+      return
+    }
+
+    if (prepared.directVisionFallback !== true) await this.validateRoute(route, options.signal)
+    const downstream = this.downstreamOptions(options, prepared, route)
+    let pendingSetupUsage = handle.setupUsage
+    for await (const chunk of this.ctx.llm.stream(downstream)) {
+      if (chunk.type === 'usage') {
+        yield { type: 'usage', usage: addUsage(pendingSetupUsage, chunk.usage) ?? chunk.usage }
+        pendingSetupUsage = undefined
+        continue
+      }
+      if (chunk.type === 'finish' && pendingSetupUsage !== undefined) {
+        yield { type: 'usage', usage: pendingSetupUsage }
+        pendingSetupUsage = undefined
+      }
+      yield chunk
+    }
+  }
+}
