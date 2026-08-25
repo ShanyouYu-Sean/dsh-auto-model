@@ -21,6 +21,8 @@ export declare class AutoModelAdapter extends LlmAdapter {
     private directEligible;
     private prepare;
     private route;
+    private trace;
+    private traceText;
     private validateRoute;
     private direct;
     private downstreamOptions;

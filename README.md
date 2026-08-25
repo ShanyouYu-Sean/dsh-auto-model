@@ -27,6 +27,7 @@
 ## 成本控制
 
 - 每个真人用户 Turn 只分类一次；Agent 后续工具步骤复用同一决策。
+- 每个正式 Agent step 会在历史轨迹中记录实际 tier、最终 Provider/模型和 reasoning effort；该轨迹在后续上游请求前自动剔除，不占用模型上下文。
 - 分类调用只携带最新真人请求和少量结构化元数据，不携带完整 System Prompt、Skills 目录或完整历史。
 - `session-title`、`compaction` 等辅助调用不运行分类器，固定走 `simple`。
 - 静态分类提示可以命中 Provider 前缀缓存。
@@ -48,7 +49,7 @@
 ## 安装
 
 ```bash
-dsh plugin --profile web add github:ShanyouYu-Sean/dsh-auto-model#v0.1.2
+dsh plugin --profile web add github:ShanyouYu-Sean/dsh-auto-model#v0.1.3
 systemctl --user restart dsh-web.service
 ```
 

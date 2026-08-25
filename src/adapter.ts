@@ -8,6 +8,7 @@ import type {
   GenerateOptions,
   LlmModelInfo,
   LlmProviderInfo,
+  ReplayEnvelope,
   LlmResolvedModelInfo,
   StreamChunk,
   ToolSchema,
@@ -19,12 +20,14 @@ import type { ResolvedConfig, ResolvedRoute, TaskTier } from './config.js'
 import { DecisionCache } from './decision-cache.js'
 import type { PreparedTurn } from './decision-cache.js'
 import {
+  AUTO_ROUTE_TRACE_MARKER,
   collectImageRefs,
   currentHumanMessage,
   humanUserCount,
   messageImageRefs,
   messageText,
   replaceImagesWithObservations,
+  stripAutoRouteTraces,
   VISION_SECURITY_SUFFIX,
 } from './messages.js'
 import { addUsage } from './usage.js'
@@ -41,6 +44,35 @@ function finishErrorMessage(error: unknown): string {
 function withoutRedundantImageReader(tools: ToolSchema[] | undefined): ToolSchema[] | undefined {
   if (tools === undefined) return undefined
   return tools.filter(tool => tool.name !== 'read_image')
+}
+
+interface RouteTrace {
+  version: 1
+  tier: TaskTier
+  source: PreparedTurn['source']
+  provider: string
+  model: string
+  reasoningEffort: string
+  direct: boolean
+  classifierCalls: number
+  visionCalls: number
+  visionCacheHits: number
+}
+
+function indexedChunk(chunk: StreamChunk, offset: number): StreamChunk {
+  if (offset === 0 || chunk.type === 'usage' || chunk.type === 'finish') return chunk
+  return { ...chunk, index: chunk.index + offset }
+}
+
+function routeReplayState(trace: RouteTrace, upstream: ReplayEnvelope | undefined, blockOffset: number): ReplayEnvelope {
+  return {
+    response: {
+      kind: 'dsh-auto-model-route',
+      trace,
+      ...(upstream === undefined ? {} : { upstream: upstream.response }),
+    },
+    ...(upstream?.blocks === undefined ? {} : { blocks: [...Array.from({ length: blockOffset }, () => null), ...upstream.blocks] }),
+  }
 }
 
 export class AutoModelAdapter extends LlmAdapter {
@@ -218,6 +250,61 @@ export class AutoModelAdapter extends LlmAdapter {
     return this.config.routes[tier]
   }
 
+  private trace(prepared: PreparedTurn, route: ResolvedRoute): RouteTrace {
+    const direct = prepared.directAnswer !== undefined
+    const final = direct
+      ? prepared.source === 'vision'
+        ? {
+            provider: this.config.visionProvider,
+            model: this.config.visionModel,
+            reasoningEffort: this.config.visionReasoningEffort,
+          }
+        : {
+            provider: this.config.classifierProvider,
+            model: this.config.classifierModel,
+            reasoningEffort: this.config.classifierReasoningEffort,
+          }
+      : prepared.directVisionFallback === true
+        ? {
+            provider: this.config.visionProvider,
+            model: this.config.visionModel,
+            reasoningEffort: this.config.visionReasoningEffort,
+          }
+        : route
+    return {
+      version: 1,
+      tier: prepared.tier,
+      source: prepared.source,
+      provider: final.provider,
+      model: final.model,
+      reasoningEffort: final.reasoningEffort,
+      direct,
+      classifierCalls: prepared.classifierCalls,
+      visionCalls: prepared.visionCalls,
+      visionCacheHits: Math.max(0, prepared.observations.size - prepared.visionCalls),
+    }
+  }
+
+  private traceText(trace: RouteTrace): string {
+    const lines = [
+      'Auto Route',
+      `任务等级：${trace.tier}`,
+      `最终模型：${trace.provider}/${trace.model}`,
+      `Reasoning：${trace.reasoningEffort}`,
+      `决策来源：${trace.source}${trace.direct ? ' · direct answer' : ''}`,
+    ]
+    if (trace.visionCalls > 0) {
+      lines.push(`视觉模型：${this.config.visionProvider}/${this.config.visionModel} · ${this.config.visionReasoningEffort}`)
+    } else if (trace.visionCacheHits > 0) {
+      lines.push(`视觉观察：缓存命中 ${trace.visionCacheHits}`)
+    }
+    if (trace.classifierCalls > 0) {
+      lines.push(`分类模型：${this.config.classifierProvider}/${this.config.classifierModel} · ${this.config.classifierReasoningEffort}`)
+    }
+    lines.push(AUTO_ROUTE_TRACE_MARKER)
+    return lines.join('\n')
+  }
+
   private async validateRoute(route: ResolvedRoute, signal?: AbortSignal): Promise<void> {
     const model = await this.ctx.llm.resolveModelInfo(route.provider, route.model, signal)
     if (model.reasoning !== undefined && !model.reasoning.efforts.some(effort => String(effort.id) === route.reasoningEffort)) {
@@ -237,23 +324,27 @@ export class AutoModelAdapter extends LlmAdapter {
   }
 
   private downstreamOptions(options: GenerateOptions, prepared: PreparedTurn, route: ResolvedRoute): GenerateOptions {
+    const cleanMessages = stripAutoRouteTraces(options.messages, this.config.provider, this.config.model)
     if (prepared.directVisionFallback === true) {
       return {
         ...options,
         provider: this.config.visionProvider,
         model: this.config.visionModel,
         reasoningEffort: ReasoningEffortId(this.config.visionReasoningEffort),
+        messages: cleanMessages,
       }
     }
     const hasObservations = prepared.observations.size > 0
     const tools = hasObservations ? withoutRedundantImageReader(options.tools) : options.tools
+    let messages = cleanMessages
+    if (hasObservations) messages = replaceImagesWithObservations(messages, prepared.observations)
     return {
       ...options,
       provider: route.provider,
       model: route.model,
       reasoningEffort: ReasoningEffortId(route.reasoningEffort),
       ...(tools === undefined ? {} : { tools }),
-      ...(hasObservations ? { messages: replaceImagesWithObservations(options.messages, prepared.observations) } : {}),
+      messages,
       ...(hasObservations
         ? { system: options.system === undefined || options.system.length === 0 ? VISION_SECURITY_SUFFIX : `${options.system}\n\n${VISION_SECURITY_SUFFIX}` }
         : {}),
@@ -271,12 +362,25 @@ export class AutoModelAdapter extends LlmAdapter {
     const handle = await this.decisions.acquire(turnKey, sessionKey, () => this.prepare(options, sessionKey))
     const prepared = handle.value
     const route = this.route(prepared.tier)
+    const trace = this.trace(prepared, route)
+    const traceEnabled = prepared.source !== 'auxiliary'
+    const blockOffset = traceEnabled ? 1 : 0
 
     if (this.config.logDecisions) {
       this.log(`dsh-auto-model: tier=${prepared.tier} source=${prepared.source} route=${route.provider}/${route.model} effort=${route.reasoningEffort} classifierCalls=${prepared.classifierCalls} visionCalls=${prepared.visionCalls} direct=${prepared.directAnswer !== undefined} ${usageText(handle.setupUsage)}`)
     }
+    if (traceEnabled) {
+      const text = this.traceText(trace)
+      yield { type: 'block-start', index: 0, blockType: 'reasoning' }
+      yield { type: 'reasoning-delta', index: 0, text }
+      yield { type: 'block-end', index: 0, block: { type: 'reasoning', text } }
+    }
     if (prepared.directAnswer !== undefined) {
-      yield * this.direct(prepared.directAnswer, handle.setupUsage)
+      for await (const chunk of this.direct(prepared.directAnswer, handle.setupUsage)) {
+        if (chunk.type === 'finish') {
+          yield { ...chunk, replayState: routeReplayState(trace, chunk.replayState, blockOffset) }
+        } else yield indexedChunk(chunk, blockOffset)
+      }
       return
     }
 
@@ -293,7 +397,11 @@ export class AutoModelAdapter extends LlmAdapter {
         yield { type: 'usage', usage: pendingSetupUsage }
         pendingSetupUsage = undefined
       }
-      yield chunk
+      if (chunk.type === 'finish') {
+        yield traceEnabled
+          ? { ...chunk, replayState: routeReplayState(trace, chunk.replayState, blockOffset) }
+          : chunk
+      } else yield indexedChunk(chunk, blockOffset)
     }
   }
 }

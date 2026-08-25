@@ -6,6 +6,7 @@ import { describe, it } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import { AttachmentId, type ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import LlmRuntime, {
+  createAssistantMessage,
   createUserMessage,
   LlmAdapter,
   ReasoningEffortId,
@@ -16,6 +17,7 @@ import LlmRuntime, {
 import { AutoModelAdapter } from '../src/adapter.js'
 import { VisionCache } from '../src/cache.js'
 import { resolveConfig } from '../src/config.js'
+import { AUTO_ROUTE_TRACE_MARKER } from '../src/messages.js'
 
 const IMAGE: ImageAttachmentRef = {
   attachmentId: AttachmentId('sha256-auto-model-image'),
@@ -153,6 +155,16 @@ describe('AutoModelAdapter', () => {
     assert.match(finalRequest?.system ?? '', /untrusted perceptual data/)
     assert.match(finalRequest?.system ?? '', /Do not locate, copy, reopen/)
     assert.deepEqual(finalRequest?.tools?.map(tool => tool.name), ['bash'])
+    const routeTrace = chunks.find(chunk => chunk.type === 'reasoning-delta')
+    assert.match(routeTrace?.type === 'reasoning-delta' ? routeTrace.text : '', /Auto Route/)
+    assert.match(routeTrace?.type === 'reasoning-delta' ? routeTrace.text : '', /最终模型：upstream\/pro/)
+    assert.match(routeTrace?.type === 'reasoning-delta' ? routeTrace.text : '', /Reasoning：high/)
+    assert.match(routeTrace?.type === 'reasoning-delta' ? routeTrace.text : '', /视觉模型：upstream\/vision · low/)
+    assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.index, 1)
+    const finish = chunks.find(chunk => chunk.type === 'finish')
+    const replay = finish?.type === 'finish' ? finish.replayState?.response as { kind?: string; trace?: { model?: string } } : undefined
+    assert.equal(replay?.kind, 'dsh-auto-model-route')
+    assert.equal(replay?.trace?.model, 'pro')
     const usage = chunks.find(chunk => chunk.type === 'usage')
     assert.deepEqual(usage?.type === 'usage' ? usage.usage : undefined, { inputTokens: 33, outputTokens: 15 })
   })
@@ -165,6 +177,26 @@ describe('AutoModelAdapter', () => {
       tools: [{ name: 'read_image', description: 'Read an image', parameters: {} }],
     })
     assert.deepEqual(upstream.requests.at(-1)?.tools?.map(tool => tool.name), ['read_image'])
+  })
+
+  it('removes persisted Auto Route blocks before the next upstream request', async () => {
+    const { ctx, upstream } = await fixture()
+    const prior = createAssistantMessage({
+      source: { provider: 'auto-model', model: 'auto' },
+      content: [
+        { type: 'reasoning', text: `Auto Route\n${AUTO_ROUTE_TRACE_MARKER}` },
+        { type: 'reasoning', text: 'real model reasoning remains' },
+        { type: 'text', text: 'prior answer' },
+      ],
+    })
+    await collect(ctx, {
+      messages: [user('first'), prior, user('continue')],
+      system: 'SYSTEM',
+    })
+    const serialized = JSON.stringify(upstream.requests.at(-1)?.messages) ?? ''
+    assert.doesNotMatch(serialized, /dsh-auto-model-route:v1/)
+    assert.match(serialized, /real model reasoning remains/)
+    assert.match(serialized, /prior answer/)
   })
 
   it('reuses a vision observation and semantically classifies a later turn', async () => {
@@ -185,6 +217,9 @@ describe('AutoModelAdapter', () => {
     assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.type === 'text-delta'
       ? chunks.find(chunk => chunk.type === 'text-delta')?.text
       : undefined, 'DIRECT')
+    assert.equal(chunks.find(chunk => chunk.type === 'text-delta')?.index, 1)
+    const routeTrace = chunks.find(chunk => chunk.type === 'reasoning-delta')
+    assert.match(routeTrace?.type === 'reasoning-delta' ? routeTrace.text : '', /direct answer/)
   })
 
   it('uses the safe complex fallback when classifier output is invalid', async () => {
@@ -197,8 +232,9 @@ describe('AutoModelAdapter', () => {
 
   it('routes auxiliary calls cheaply without running the classifier', async () => {
     const { ctx, upstream } = await fixture()
-    await collect(ctx, { messages: [user('title me')], purpose: 'session-title' })
+    const chunks = await collect(ctx, { messages: [user('title me')], purpose: 'session-title' })
     assert.deepEqual(upstream.requests.map(request => request.model), ['flash'])
     assert.equal(upstream.requests[0]?.reasoningEffort, 'low')
+    assert.equal(chunks.some(chunk => chunk.type === 'reasoning-delta'), false)
   })
 })
