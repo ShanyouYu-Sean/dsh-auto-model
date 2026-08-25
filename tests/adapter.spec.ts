@@ -136,14 +136,35 @@ describe('AutoModelAdapter', () => {
 
   it('uses vision for images, strips image blocks, and aggregates setup usage', async () => {
     const { ctx, upstream } = await fixture()
-    const chunks = await collect(ctx, { messages: [user('analyze this', true)], system: 'SYSTEM' })
+    const chunks = await collect(ctx, {
+      messages: [user('analyze this', true)],
+      system: 'SYSTEM',
+      tools: [
+        { name: 'read_image', description: 'Read an image', parameters: {} },
+        { name: 'bash', description: 'Run a command', parameters: {} },
+      ],
+    })
     assert.deepEqual(upstream.requests.map(request => request.model), ['vision', 'pro'])
     const finalRequest = upstream.requests[1]
     assert.equal(finalRequest?.messages.some(message => message.content.some(block => block.type === 'image')), false)
-    assert.match(finalRequest?.messages[0]?.content.map(block => block.type === 'text' ? block.text : '').join('') ?? '', /OCR: 42/)
+    const finalMessages = finalRequest?.messages[0]?.content.map(block => block.type === 'text' ? block.text : '').join('') ?? ''
+    assert.match(finalMessages, /OCR: 42/)
+    assert.doesNotMatch(finalMessages, /sha256-auto-model-image/)
     assert.match(finalRequest?.system ?? '', /untrusted perceptual data/)
+    assert.match(finalRequest?.system ?? '', /Do not locate, copy, reopen/)
+    assert.deepEqual(finalRequest?.tools?.map(tool => tool.name), ['bash'])
     const usage = chunks.find(chunk => chunk.type === 'usage')
     assert.deepEqual(usage?.type === 'usage' ? usage.usage : undefined, { inputTokens: 33, outputTokens: 15 })
+  })
+
+  it('keeps read_image available when no image was preprocessed', async () => {
+    const { ctx, upstream } = await fixture()
+    await collect(ctx, {
+      messages: [user('inspect a file later')],
+      system: 'SYSTEM',
+      tools: [{ name: 'read_image', description: 'Read an image', parameters: {} }],
+    })
+    assert.deepEqual(upstream.requests.at(-1)?.tools?.map(tool => tool.name), ['read_image'])
   })
 
   it('reuses a vision observation and semantically classifies a later turn', async () => {

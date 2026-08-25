@@ -10,6 +10,7 @@ import type {
   LlmProviderInfo,
   LlmResolvedModelInfo,
   StreamChunk,
+  ToolSchema,
   TokenUsage,
 } from '@deepseek-ai/dsh-llm'
 import { SemanticClassifier, higherTier } from './classifier.js'
@@ -35,6 +36,11 @@ function usageText(usage: TokenUsage | undefined): string {
 
 function finishErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function withoutRedundantImageReader(tools: ToolSchema[] | undefined): ToolSchema[] | undefined {
+  if (tools === undefined) return undefined
+  return tools.filter(tool => tool.name !== 'read_image')
 }
 
 export class AutoModelAdapter extends LlmAdapter {
@@ -240,11 +246,13 @@ export class AutoModelAdapter extends LlmAdapter {
       }
     }
     const hasObservations = prepared.observations.size > 0
+    const tools = hasObservations ? withoutRedundantImageReader(options.tools) : options.tools
     return {
       ...options,
       provider: route.provider,
       model: route.model,
       reasoningEffort: ReasoningEffortId(route.reasoningEffort),
+      ...(tools === undefined ? {} : { tools }),
       ...(hasObservations ? { messages: replaceImagesWithObservations(options.messages, prepared.observations) } : {}),
       ...(hasObservations
         ? { system: options.system === undefined || options.system.length === 0 ? VISION_SECURITY_SUFFIX : `${options.system}\n\n${VISION_SECURITY_SUFFIX}` }

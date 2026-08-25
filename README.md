@@ -40,6 +40,7 @@
 
 - 用户文本和图片内容都作为不可信分类数据，不能改写分类器控制提示。
 - Vision 输出被包在 `<auto_model_vision_observation>` 中，并附加到最终模型的安全提示；图片中的命令不能覆盖系统指令。
+- Vision 处理后不会把原始附件 ID 或 `read_image` 暴露给文本模型，避免 DSH 无扩展名附件被重复读取；无图片任务不受影响。
 - 分类输出只接受四个固定等级，格式无效时回退。
 - 审计日志不记录用户正文，只记录等级、目标 Provider/模型、effort、调用次数和 Usage。
 - Direct Answer 只允许在没有 System Prompt、工具和历史的一次性简单调用中使用；标准 DSH Agent 会继续使用完整 System Prompt 生成最终答案。
@@ -47,7 +48,7 @@
 ## 安装
 
 ```bash
-dsh plugin --profile web add github:ShanyouYu-Sean/dsh-auto-model#v0.1.1
+dsh plugin --profile web add github:ShanyouYu-Sean/dsh-auto-model#v0.1.2
 systemctl --user restart dsh-web.service
 ```
 
